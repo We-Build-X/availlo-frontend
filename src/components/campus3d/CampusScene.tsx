@@ -23,6 +23,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
+import {
+  HERO_SLUGS,
+  buildHero,
+  createHeroMaterials,
+  disposeHeroMaterials,
+} from "./heroModels";
 import type { BuildingStatus } from "@/hooks/useBuildingStatus";
 
 const STATUS_TO_HEX: Record<BuildingStatus, number> = {
@@ -218,6 +224,10 @@ export default function CampusScene({
     const unnamedRoofMat = new THREE.MeshLambertMaterial({ color: 0x99a1ab });
     const unnamedLineMat = new THREE.LineBasicMaterial({ color: darken(0x99a1ab) });
     const parapetMat = new THREE.MeshLambertMaterial({ color: 0x64748b });
+    // Photo-derived hero set (public/buildings photos → heroModels.ts)
+    const heroMats = createHeroMaterials();
+    // invisible selection volumes over hero composites
+    const heroPickMat = new THREE.MeshBasicMaterial({ visible: false });
 
     const pickables: THREE.Mesh[] = [];
     const labels: THREE.Sprite[] = [];
@@ -327,10 +337,13 @@ export default function CampusScene({
     };
     const applyStatuses = () => {
       for (const mesh of pickables) {
-        const { slug, line } = mesh.userData as {
+        const { slug, line, heroPick } = mesh.userData as {
           slug: string;
           line?: THREE.LineSegments;
+          heroPick?: boolean;
         };
+        // hero pick volumes stay invisible; the pill carries their status
+        if (heroPick) continue;
         const status: BuildingStatus = statusRef.current.get(slug) ?? "UNKNOWN";
         mesh.material = [
           roofMats.get(status) ?? roofMats.get("UNKNOWN")!,
@@ -384,11 +397,49 @@ export default function CampusScene({
           if (outer.length < 4) continue;
           const ring = signedArea(outer) < 0 ? [...outer].reverse() : outer;
 
-          const shape = new THREE.Shape(
-            ring
-              .slice(0, -1)
-              .map(([lng, lat]) => new THREE.Vector2(toX(lng), -toZ(lat))),
-          );
+          const shapePts = ring
+            .slice(0, -1)
+            .map(([lng, lat]) => new THREE.Vector2(toX(lng), -toZ(lat)));
+          const shape = new THREE.Shape(shapePts);
+
+          // Area-weighted (shoelace) centroid — label/model anchor that
+          // stays centered on irregular footprints.
+          const c2 = areaCentroid(shapePts);
+
+          // ---- photo-derived heroes: real models (public/buildings/*.jpg
+          // encoded in heroModels.ts), replacing the generic extrude.
+          if (p.named && HERO_SLUGS.has(p.slug)) {
+            const built = buildHero(p.slug, heroMats);
+            if (built) {
+              built.group.position.set(c2.x, 0, c2.y);
+              namedGroup.add(built.group);
+              // Invisible pick volume so selection + tap-to-focus work on
+              // the composite model (heroPick: applyStatuses must not
+              // overwrite its material).
+              const pick = new THREE.Mesh(
+                new THREE.BoxGeometry(built.W + 2, built.height, built.D + 2),
+                heroPickMat,
+              );
+              pick.position.set(c2.x, built.height / 2, c2.y);
+              pick.userData = { slug: p.slug, heroPick: true };
+              namedGroup.add(pick);
+              pickables.push(pick);
+
+              const sprite = labelSprite(p.title);
+              sprite.position.set(c2.x, built.height + 3, c2.y);
+              sprite.userData = { slug: p.slug };
+              namedGroup.add(sprite);
+              labels.push(sprite);
+
+              centers.set(p.slug, {
+                x: c2.x,
+                y: built.height / 2,
+                z: c2.y,
+                h: built.height,
+              });
+              continue;
+            }
+          }
           // Unnamed ML volumes get ±1.1 m deterministic jitter: ML
           // detections occasionally overlap, and exactly-equal top faces
           // between a grey blob and a colored venue would shimmer
@@ -403,14 +454,6 @@ export default function CampusScene({
             bevelEnabled: false,
           });
           geo.rotateX(-Math.PI / 2); // extrusion +Z -> world up (+Y)
-
-          // Label anchor: area-weighted (shoelace) centroid of the ring —
-          // NOT the pin (matched footprints can sit tens of meters from
-          // their hand-pin), and NOT the vertex mean (it drifts off-center
-          // on irregular wings like the Y-Building).
-          const c2 = areaCentroid(
-            ring.slice(0, -1).map(([lng, lat]) => new THREE.Vector2(toX(lng), -toZ(lat))),
-          );
 
           if (!p.named) {
             unnamedGeos.push(geo);
@@ -673,6 +716,8 @@ export default function CampusScene({
       unnamedRoofMat.dispose();
       unnamedLineMat.dispose();
       parapetMat.dispose();
+      heroPickMat.dispose();
+      disposeHeroMaterials(heroMats);
       wallMat.dispose();
       wallTexture.dispose();
       renderer.dispose();
