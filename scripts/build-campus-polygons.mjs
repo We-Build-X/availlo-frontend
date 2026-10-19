@@ -74,6 +74,15 @@ const HEIGHT_OVERRIDES = {
   "Entry point": 4,
 };
 
+// Hand-verified position corrections: slug -> [lng, lat].
+// Collected with the /3d DEV double-click coordinate picker: the campus
+// mapper taps the REAL building's spot and pastes coords here. An
+// override moves the pin BEFORE the spatial join, so the venue claims
+// the right blob on rebuild (`bun run build:data`).
+const PIN_OVERRIDES = {
+  // "ict-ii-300c": [7.9xxxx, 5.0xxxx],
+};
+
 const slugify = (title) =>
   title
     .toLowerCase()
@@ -186,8 +195,14 @@ function main() {
   // first-come-first-serve mis-assignment), then by centroid distance,
   // radius-capped.
   const pairs = [];
+  // Effective pin: hand-verified corrections beat the raw hand-pin.
+  const pinPt = (f) => {
+    const slug =
+      joinSlugs.get(f.properties.title) ?? slugify(f.properties.title);
+    return PIN_OVERRIDES[slug] ?? f.geometry.coordinates;
+  };
   buildings.features.forEach((f, pi) => {
-    const pt = f.geometry.coordinates;
+    const pt = pinPt(f);
     footprints.forEach((fp, k) => {
       const g = fp.geometry;
       const polys = g.type === "Polygon" ? [g.coordinates] : g.coordinates;
@@ -210,7 +225,7 @@ function main() {
   const features = buildings.features.map((f, i) => {
     const title = f.properties.title;
     const category = f.properties.category ?? "other";
-    const pt = f.geometry.coordinates;
+    const pt = pinPt(f);
     const slug = joinSlugs.get(title) ?? slugify(title);
     const m = pinMatch.get(i);
 

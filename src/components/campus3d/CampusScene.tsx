@@ -68,6 +68,9 @@ interface CampusSceneProps {
   /** Current selection: venue slug to orbit into, "" to return to the
    * campus fit, null = do nothing (initial state). */
   focusSlug?: string | null;
+  /** DEV only: fired when the user double-clicks the ground, with the
+   * picked point as [lng, lat]. Ground-truth pin corrections. */
+  onDevCoords?: (lngLat: [number, number]) => void;
 }
 
 /** Equirectangular meters-per-degree at the campus latitude. */
@@ -84,6 +87,25 @@ const signedArea = (ring: number[][]): number => {
   return a / 2;
 };
 
+/** Area-weighted (shoelace) centroid — the vertex MEAN drifts off true
+ * center on irregular footprints (Y-shaped wings, courtyards). */
+const areaCentroid = (pts: THREE.Vector2[]): THREE.Vector2 => {
+  let a = 0;
+  let cx = 0;
+  let cy = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i];
+    const q = pts[(i + 1) % pts.length];
+    const cross = p.x * q.y - q.x * p.y;
+    a += cross;
+    cx += (p.x + q.x) * cross;
+    cy += (p.y + q.y) * cross;
+  }
+  a /= 2;
+  if (Math.abs(a) < 1e-6) return pts[0].clone();
+  return new THREE.Vector2(cx / (6 * a), cy / (6 * a));
+};
+
 /** Deterministic tiny hash for label jitter — stable across reloads. */
 const hashStr = (s: string): number => {
   let h = 0;
@@ -95,13 +117,16 @@ export default function CampusScene({
   statusBySlug,
   onSelect,
   focusSlug = null,
+  onDevCoords,
 }: CampusSceneProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   // Latest props without tearing the scene down when statuses refresh.
   const statusRef = useRef(statusBySlug);
   const selectRef = useRef(onSelect);
+  const devCoordsRef = useRef(onDevCoords);
   statusRef.current = statusBySlug;
   selectRef.current = onSelect;
+  devCoordsRef.current = onDevCoords;
 
   const [failed, setFailed] = useState(false);
   // Camera-flight handle exposed from the imperative effect to the
@@ -192,7 +217,7 @@ export default function CampusScene({
     }
     const unnamedRoofMat = new THREE.MeshLambertMaterial({ color: 0x99a1ab });
     const unnamedLineMat = new THREE.LineBasicMaterial({ color: darken(0x99a1ab) });
-    const oneOffs: Array<THREE.Texture | THREE.Material> = [];
+    const parapetMat = new THREE.MeshLambertMaterial({ color: 0x64748b });
 
     const pickables: THREE.Mesh[] = [];
     const labels: THREE.Sprite[] = [];
@@ -292,9 +317,8 @@ export default function CampusScene({
       return sprite;
     };
 
-    // Recolor shared materials when statuses arrive/change. Buildings
-    // with a real satellite roof keep it (roof stays LOAD); availability
-    // shows on the label pill tint + edge lines.
+    // Recolor shared materials when statuses arrive/change. Roofs carry
+    // the status color; label pills get a matching light tint.
     const PILL_TINT: Record<BuildingStatus, number> = {
       FREE: 0xbdf0dd,
       ENDING_SOON: 0xffe8c2,
@@ -303,18 +327,16 @@ export default function CampusScene({
     };
     const applyStatuses = () => {
       for (const mesh of pickables) {
-        const ud = mesh.userData as {
+        const { slug, line } = mesh.userData as {
           slug: string;
           line?: THREE.LineSegments;
-          roofMat?: THREE.MeshLambertMaterial;
-          roofLoaded?: boolean;
         };
-        const status: BuildingStatus = statusRef.current.get(ud.slug) ?? "UNKNOWN";
-        const roof = ud.roofLoaded && ud.roofMat ? ud.roofMat : (roofMats.get(status) ?? roofMats.get("UNKNOWN")!);
-        mesh.material = [roof, wallMat];
-        if (ud.line) {
-          ud.line.material = lineMats.get(status) ?? lineMats.get("UNKNOWN")!;
-        }
+        const status: BuildingStatus = statusRef.current.get(slug) ?? "UNKNOWN";
+        mesh.material = [
+          roofMats.get(status) ?? roofMats.get("UNKNOWN")!,
+          wallMat,
+        ];
+        if (line) line.material = lineMats.get(status) ?? lineMats.get("UNKNOWN")!;
       }
       for (const sprite of labels) {
         const { slug } = sprite.userData as { slug: string };
@@ -325,6 +347,9 @@ export default function CampusScene({
     };
 
     let needsRender = true;
+    // Data projection origin, captured during scene build; the DEV ground
+    // picker converts ray hits back to lng/lat through these.
+    const proj = { lng: 5.042, lat: 7.977, ready: false };
 
     void featuresPromise
       .then((features) => {
@@ -344,9 +369,13 @@ export default function CampusScene({
         const centerLat = (minLat + maxLat) / 2;
         const toX = (lng: number) => (lng - centerLng) * M_PER_DEG_LNG;
         const toZ = (lat: number) => (lat - centerLat) * M_PER_DEG_LAT;
+        proj.lng = centerLng;
+        proj.lat = centerLat;
+        proj.ready = true;
 
         const namedGroup = new THREE.Group();
         const unnamedGeos: THREE.ExtrudeGeometry[] = [];
+        const parapetGeos: THREE.ExtrudeGeometry[] = [];
 
         for (const f of features) {
           const p = f.properties;
@@ -375,18 +404,13 @@ export default function CampusScene({
           });
           geo.rotateX(-Math.PI / 2); // extrusion +Z -> world up (+Y)
 
-          // Label anchor: the ring centroid (mean of the unique points),
-          // NOT the pin — matched feetprints can sit tens of meters from
-          // their hand-pin, and a pin-anchored label floats in space.
-          let cx = 0;
-          let cz = 0;
-          const unique = ring.length > 1 ? ring.slice(0, -1) : ring;
-          for (const [lng, lat] of unique) {
-            cx += toX(lng);
-            cz += -toZ(lat);
-          }
-          cx /= unique.length;
-          cz /= unique.length;
+          // Label anchor: area-weighted (shoelace) centroid of the ring —
+          // NOT the pin (matched footprints can sit tens of meters from
+          // their hand-pin), and NOT the vertex mean (it drifts off-center
+          // on irregular wings like the Y-Building).
+          const c2 = areaCentroid(
+            ring.slice(0, -1).map(([lng, lat]) => new THREE.Vector2(toX(lng), -toZ(lat))),
+          );
 
           if (!p.named) {
             unnamedGeos.push(geo);
@@ -411,12 +435,40 @@ export default function CampusScene({
           mesh.userData = { slug: p.slug, line: edges };
 
           const sprite = labelSprite(p.title);
-          sprite.position.set(cx, height + 3, cz);
+          sprite.position.set(c2.x, height + 3, c2.y);
           sprite.userData = { slug: p.slug };
           namedGroup.add(sprite);
           labels.push(sprite);
 
-          centers.set(p.slug, { x: cx, y: height / 2, z: cz, h: height });
+          centers.set(p.slug, {
+            x: c2.x,
+            y: height / 2,
+            z: c2.y,
+            h: height,
+          });
+
+          // Parapet lip: a thin rim following the roof edge (footprint
+          // shrunk 7% toward the centroid, extruded 0.55 m). This is the
+          // detail that separates "extruded polygon" from "building".
+          const parapetShape = new THREE.Shape(
+            ring
+              .slice(0, -1)
+              .map(([lng, lat]) => {
+                const x = toX(lng);
+                const y = -toZ(lat);
+                return new THREE.Vector2(
+                  c2.x + (x - c2.x) * 0.93,
+                  c2.y + (y - c2.y) * 0.93,
+                );
+              }),
+          );
+          const pGeo = new THREE.ExtrudeGeometry(parapetShape, {
+            depth: 0.55,
+            bevelEnabled: false,
+          });
+          pGeo.rotateX(-Math.PI / 2);
+          pGeo.translate(0, height, 0);
+          parapetGeos.push(pGeo);
         }
 
         // Unnamed pool: one merged mesh + one merged edges object —
@@ -444,6 +496,21 @@ export default function CampusScene({
           }
         }
 
+        // Parapets merge into ONE mesh (shared slate material).
+        if (parapetGeos.length) {
+          const merged = mergeGeometries(parapetGeos, false);
+          if (merged) {
+            const rim = new THREE.Mesh(merged, parapetMat);
+            rim.renderOrder = 2;
+            scene.add(rim);
+            for (const geo of parapetGeos) geo.dispose();
+          } else {
+            for (const geo of parapetGeos) {
+              scene.add(new THREE.Mesh(geo, parapetMat));
+            }
+          }
+        }
+
         scene.add(namedGroup);
 
         // Fit the camera to the campus extent.
@@ -465,97 +532,6 @@ export default function CampusScene({
           .addScaledVector(introDir, 1.45)
           .add(new THREE.Vector3(0, dist * 0.22, 0));
         animateTo(fitPos, fitTarget, 1600);
-
-        // ---- satellite terrain (build-time fetched: `bun run fetch:satellite`) ----
-        // Real imagery as ground (roads, grass, paths) + as the ROOF crops
-        // of named venues. Falls back to flat ground + status-colored
-        // roofs when public/terrain is missing.
-        const texLoader = new THREE.TextureLoader();
-        void fetch(`${import.meta.env.BASE_URL}terrain/index.json`)
-          .then((r) => (r.ok ? r.json() : Promise.reject(new Error("no terrain"))))
-          .then(
-            (
-              manifest: {
-                ground?: { bbox: number[] };
-                roofs?: Record<string, { bbox: number[] }>;
-              },
-            ) => {
-              if (disposed) return;
-
-              if (manifest.ground?.bbox) {
-                const [gMinLng, gMinLat, gMaxLng, gMaxLat] = manifest.ground.bbox;
-                const gw = (gMaxLng - gMinLng) * M_PER_DEG_LNG;
-                const gh = (gMaxLat - gMinLat) * M_PER_DEG_LAT;
-                texLoader.load(
-                  `${import.meta.env.BASE_URL}terrain/campus-sat.jpg`,
-                  (tex) => {
-                    if (disposed) return;
-                    tex.colorSpace = THREE.SRGBColorSpace;
-                    tex.generateMipmaps = true;
-                    tex.minFilter = THREE.LinearMipmapLinearFilter;
-                    const mat = new THREE.MeshLambertMaterial({ map: tex });
-                    oneOffs.push(tex, mat);
-                    const img = new THREE.Mesh(new THREE.PlaneGeometry(gw, gh), mat);
-                    img.rotation.x = -Math.PI / 2;
-                    img.position.set(
-                      ((gMinLng + gMaxLng) / 2 - centerLng) * M_PER_DEG_LNG,
-                      0.06,
-                      -(((gMinLat + gMaxLat) / 2 - centerLat) * M_PER_DEG_LAT),
-                    );
-                    scene.add(img);
-                    grid.visible = false; // CAD grid redundant over real imagery
-                    needsRender = true;
-                  },
-                  undefined,
-                  () => {}, // terrain failed: flat-ground fallback stays
-                );
-              }
-
-              for (const mesh of pickables) {
-                const ud = mesh.userData as {
-                  slug: string; roofMat?: THREE.MeshLambertMaterial; roofLoaded?: boolean;
-                };
-                const entry = manifest.roofs?.[ud.slug];
-                if (!entry?.bbox) continue;
-                const [rMinLng, rMinLat, rMaxLng, rMaxLat] = entry.bbox;
-                const x0 = toX(rMinLng);
-                const w = (rMaxLng - rMinLng) * M_PER_DEG_LNG;
-                // Shape Y = -toZ(lat): south (low lat) is the LARGE y.
-                const ySouth = -toZ(rMinLat);
-                const yNorth = -toZ(rMaxLat);
-                const h = ySouth - yNorth;
-
-                const roofMat = new THREE.MeshLambertMaterial({ color: 0x8d959f });
-                oneOffs.push(roofMat);
-                ud.roofMat = roofMat;
-                texLoader.load(
-                  `${import.meta.env.BASE_URL}terrain/roof-${ud.slug}.jpg`,
-                  (tex) => {
-                    if (disposed) return;
-                    tex.colorSpace = THREE.SRGBColorSpace;
-                    tex.wrapS = THREE.RepeatWrapping;
-                    tex.wrapT = THREE.RepeatWrapping;
-                    // Cap UVs are raw shape meters: map the image frame
-                    // onto the footprint bbox. North must land at v'=1,
-                    // so v repeats negative ((ySouth - y) / h).
-                    tex.repeat.set(1 / w, -1 / h);
-                    tex.offset.set(-x0 / w, ySouth / h);
-                    tex.generateMipmaps = true;
-                    tex.minFilter = THREE.LinearMipmapLinearFilter;
-                    roofMat.map = tex;
-                    roofMat.color.setHex(0xffffff);
-                    roofMat.needsUpdate = true;
-                    ud.roofLoaded = true;
-                    applyStatuses();
-                    needsRender = true;
-                  },
-                  undefined,
-                  () => {}, // keep the status-colored fallback roof
-                );
-              }
-            },
-          )
-          .catch(() => {}); // no terrain manifest: confirm fallbacks
 
         applyStatuses();
         needsRender = true;
@@ -592,6 +568,28 @@ export default function CampusScene({
     };
     renderer.domElement.addEventListener("pointerdown", onPointerDown);
     renderer.domElement.addEventListener("pointerup", onPointerUp);
+
+    // DEV ground-truth picker: double-click the ground to read its
+    // lng/lat — feeds venue pin corrections (PIN_OVERRIDES in the
+    // polygon build). Ground plane only; buildings are not raycast here.
+    let onDbl: ((e: MouseEvent) => void) | null = null;
+    if (import.meta.env.DEV) {
+      const groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+      const groundHit = new THREE.Vector3();
+      onDbl = (e: MouseEvent) => {
+        const rect = renderer.domElement.getBoundingClientRect();
+        ndc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+        ndc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+        raycaster.setFromCamera(ndc, camera);
+        if (raycaster.ray.intersectPlane(groundPlane, groundHit)) {
+          devCoordsRef.current?.([
+            groundHit.x / M_PER_DEG_LNG + proj.lng,
+            -groundHit.z / M_PER_DEG_LAT + proj.lat,
+          ]);
+        }
+      };
+      renderer.domElement.addEventListener("dblclick", onDbl);
+    }
 
     // ---- sizing ----
     const resize = () => {
@@ -660,6 +658,7 @@ export default function CampusScene({
       controls.dispose();
       renderer.domElement.removeEventListener("pointerdown", onPointerDown);
       renderer.domElement.removeEventListener("pointerup", onPointerUp);
+      if (onDbl) renderer.domElement.removeEventListener("dblclick", onDbl);
       scene.traverse((obj) => {
         if (obj instanceof THREE.Mesh || obj instanceof THREE.LineSegments) {
           obj.geometry.dispose();
@@ -673,9 +672,9 @@ export default function CampusScene({
       for (const m of lineMats.values()) m.dispose();
       unnamedRoofMat.dispose();
       unnamedLineMat.dispose();
+      parapetMat.dispose();
       wallMat.dispose();
       wallTexture.dispose();
-      for (const o of oneOffs) o.dispose();
       renderer.dispose();
       renderer.domElement.remove();
     };

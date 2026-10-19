@@ -59,6 +59,9 @@ export default function Campus3D() {
   const { data: buildings, isLoading, isMock } = useBuildingStatus();
 
   const [selected, setSelected] = useState<string | null>(null);
+  // DEV pin-correction picker: the scene fires this on ground double-click.
+  const [devCoords, setDevCoords] = useState<[number, number] | null>(null);
+  const [copied, setCopied] = useState(false);
 
   const statusBySlug = useMemo(() => {
     const m = new Map<string, BuildingStatus>();
@@ -119,6 +122,7 @@ export default function Campus3D() {
           statusBySlug={statusBySlug}
           onSelect={onSelect}
           focusSlug={selected ?? null}
+          onDevCoords={import.meta.env.DEV ? setDevCoords : undefined}
         />
       </Suspense>
 
@@ -150,6 +154,34 @@ export default function Campus3D() {
       {!selected && (
         <div className="absolute top-[4.75rem] left-3 z-10 rounded-xl bg-white/90 px-3 py-2 text-[11px] text-slate-600 shadow-sm backdrop-blur">
           drag to orbit · pinch / scroll to zoom · tap a green building
+          {import.meta.env.DEV && (
+            <span className="font-semibold text-slate-800">
+              {" "}
+              · double-click ground = copy coords
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* DEV ground-truth chip: pick real-building spots for pin fixes */}
+      {import.meta.env.DEV && devCoords && (
+        <div className="absolute top-3 left-1/2 z-30 flex -translate-x-1/2 items-center gap-2 rounded-full bg-slate-900/90 px-3 py-1.5 font-mono text-[11px] text-white shadow-lg">
+          <span>
+            {devCoords[0].toFixed(6)}, {devCoords[1].toFixed(6)}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              navigator.clipboard?.writeText(
+                `${devCoords[0].toFixed(6)}, ${devCoords[1].toFixed(6)}`,
+              );
+              setCopied(true);
+              window.setTimeout(() => setCopied(false), 1500);
+            }}
+            className="rounded-full bg-white/15 px-2 py-0.5 font-sans font-bold hover:bg-white/25"
+          >
+            {copied ? "copied ✓" : "copy"}
+          </button>
         </div>
       )}
 
