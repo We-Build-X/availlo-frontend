@@ -133,6 +133,15 @@ const centroidOf = (coords) => {
   return [x / ring.length, y / ring.length];
 };
 
+/** Shoelace area in m² — identifies over-traced compound outlines. */
+const ringAreaM2 = (ring) => {
+  let a = 0;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    a += (ring[j][0] - ring[i][0]) * (ring[i][1] + ring[j][1]);
+  }
+  return (Math.abs(a) / 2) * 95700 * 110540;
+};
+
 function boxAround([lng, lat], hw, hh) {
   // Equirectangular approx — fine for <50m boxes near the equator.
   const dLng = hw / 111320 / Math.cos((lat * Math.PI) / 180);
@@ -251,12 +260,19 @@ function main() {
       confidence = "low";
     }
 
-    // `center` = where doubleClick/labels anchor. For matched venues use
-    // the footprint centroid — the hand-pin can sit tens of meters off
-    // the real shape, and labels anchored to it float in empty space.
-    const centerPt = m
-      ? centroidOf(geometry.coordinates[0])
-      : pt;
+    // `center` = where doubleClick/labels anchor. Default: the footprint
+    // centroid. Exception — over-traced compound outlines (a human drew
+    // several wings + yard as one ring; e.g. Y-Building's 88×142 m sparse
+    // outline) whose centroid lands in the void BETWEEN the drawn wings.
+    // When the ring is big and the hand-pin sits inside it, the pin is
+    // the truthful venue position.
+    const pinInside = pointInPolygon(pt, geometry.coordinates[0]);
+    const centerPt =
+      ringAreaM2(geometry.coordinates[0]) > 1800 && pinInside
+        ? pt
+        : m
+          ? centroidOf(geometry.coordinates)
+          : pt;
 
     // Tagged heights (OSM height/levels) beat category estimates.
     const height_est = height_tagged

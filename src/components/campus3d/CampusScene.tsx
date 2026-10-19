@@ -426,7 +426,17 @@ export default function CampusScene({
               pickables.push(pick);
 
               const sprite = labelSprite(p.title);
-              sprite.position.set(c2.x, built.height + 3, c2.y);
+              // Anchor at the data's `center` (pin for oversized compound
+              // rings, ring centroid otherwise) — can't drift off the
+              // venue like raw ring math on sparse outlines.
+              const la = p.center
+                ? new THREE.Vector3(
+                    (p.center[0] - centerLng) * M_PER_DEG_LNG,
+                    0,
+                    -((p.center[1] - centerLat) * M_PER_DEG_LAT),
+                  )
+                : new THREE.Vector3(c2.x, 0, c2.y);
+              sprite.position.set(la.x, built.height + 3, la.z);
               sprite.userData = { slug: p.slug };
               namedGroup.add(sprite);
               labels.push(sprite);
@@ -478,7 +488,15 @@ export default function CampusScene({
           mesh.userData = { slug: p.slug, line: edges };
 
           const sprite = labelSprite(p.title);
-          sprite.position.set(c2.x, height + 3, c2.y);
+          // Same center rule as the hero branch: data `center` first.
+          const la = p.center
+            ? new THREE.Vector3(
+                (p.center[0] - centerLng) * M_PER_DEG_LNG,
+                0,
+                -((p.center[1] - centerLat) * M_PER_DEG_LAT),
+              )
+            : new THREE.Vector3(c2.x, 0, c2.y);
+          sprite.position.set(la.x, height + 3, la.z);
           sprite.userData = { slug: p.slug };
           namedGroup.add(sprite);
           labels.push(sprite);
