@@ -23,7 +23,10 @@ import {
   type BuildingStatus,
 } from "@/hooks/useBuildingStatus";
 
-// Lazy on purpose: everything three lives in its own chunk.
+// Lazy on purpose: Mapbox / Three.js live in their own chunks.
+const MapboxCampus3D = lazy(
+  () => import("@/components/campus3d/MapboxCampus3D"),
+);
 const CampusScene = lazy(() => import("@/components/campus3d/CampusScene"));
 
 const hasWebGL = (): boolean => {
@@ -59,6 +62,7 @@ export default function Campus3D() {
   const { data: buildings, isLoading, isMock } = useBuildingStatus();
 
   const [selected, setSelected] = useState<string | null>(null);
+  const [mode, setMode] = useState<"model" | "satellite">("model");
   // DEV pin-correction picker: the scene fires this on ground double-click.
   const [devCoords, setDevCoords] = useState<[number, number] | null>(null);
   const [copied, setCopied] = useState(false);
@@ -118,23 +122,59 @@ export default function Campus3D() {
           </div>
         }
       >
-        <CampusScene
-          statusBySlug={statusBySlug}
-          onSelect={onSelect}
-          focusSlug={selected ?? null}
-          onDevCoords={import.meta.env.DEV ? setDevCoords : undefined}
-        />
+        {mode === "satellite" ? (
+          <MapboxCampus3D
+            statusBySlug={statusBySlug}
+            onSelect={onSelect}
+            focusSlug={selected ?? null}
+            onDevCoords={import.meta.env.DEV ? setDevCoords : undefined}
+          />
+        ) : (
+          <CampusScene
+            statusBySlug={statusBySlug}
+            onSelect={onSelect}
+            focusSlug={selected ?? null}
+            onDevCoords={import.meta.env.DEV ? setDevCoords : undefined}
+          />
+        )}
       </Suspense>
 
-      {/* Back */}
-      <button
-        type="button"
-        onClick={() => navigate({ to: "/map" })}
-        aria-label="Back to 2D map"
-        className="absolute top-3 left-3 z-10 flex items-center gap-2 rounded-full bg-white/95 px-4 py-2.5 text-sm font-bold text-slate-700 ring-1 ring-slate-200 hover:bg-slate-50"
-      >
-        <ArrowLeft size={16} /> 2D map
-      </button>
+      {/* Back + view mode toggle */}
+      <div className="absolute top-3 left-3 z-10 flex items-center gap-2">
+        <button
+          type="button"
+          onClick={() => navigate({ to: "/map" })}
+          aria-label="Back to 2D map"
+          className="flex items-center gap-2 rounded-full bg-white/95 px-4 py-2.5 text-sm font-bold text-slate-700 ring-1 ring-slate-200 hover:bg-slate-50"
+        >
+          <ArrowLeft size={16} /> 2D map
+        </button>
+
+        <div className="flex rounded-full bg-white/95 p-0.5 text-[11px] font-bold ring-1 ring-slate-200">
+          <button
+            type="button"
+            onClick={() => setMode("model")}
+            className={`rounded-full px-3 py-1.5 transition ${
+              mode === "model"
+                ? "bg-slate-900 text-white"
+                : "text-slate-600 hover:text-slate-900"
+            }`}
+          >
+            Model 3D
+          </button>
+          <button
+            type="button"
+            onClick={() => setMode("satellite")}
+            className={`rounded-full px-3 py-1.5 transition ${
+              mode === "satellite"
+                ? "bg-slate-900 text-white"
+                : "text-slate-600 hover:text-slate-900"
+            }`}
+          >
+            Satellite 3D
+          </button>
+        </div>
+      </div>
 
       {/* Availability summary chip */}
       <div className="absolute top-3 right-3 z-10 rounded-full bg-white/95 px-3.5 py-2 text-[11px] font-semibold text-slate-600 ring-1 ring-slate-200">

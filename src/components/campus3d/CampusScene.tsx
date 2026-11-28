@@ -3,16 +3,20 @@
  *
  * Imperative Three.js scene for /3d: extrudes the real joined campus
  * polygons (campus-polygons.geojson — OSM + Microsoft ML footprints,
- * the very same data as the /map volumes) and colors named venues by
- * live room-availability status.
+ * the very same data as the /map volumes), drapes OSM roads, footpaths,
+ * green zones, and instanced tropical trees onto the ground plane, and
+ * colors named venues by live room-availability status.
  *
- * Draw-call budget (fuoye-explore-inspired, orbit-only v1):
- * - ~30 named venues: individual meshes + edge lines + label sprites
- *   (~95 draw calls) — these participate in raycast picking
- * - ~250 unnamed ML detections: merged into ONE Lambert mesh + ONE edge
- *   lines object (2 draw calls) — visible set dressing, not pickable
- * - Lambert materials, no postprocessing, no shadow maps
- * - render-on-demand: the rAF loop renders only when the camera moved
+ * Coordinate convention (right-handed geographic):
+ *   +X = East  ((lng - centerLng) * M_PER_DEG_LNG)
+ *   +Y = Up    (meters)
+ *   -Z = North (-(lat - centerLat) * M_PER_DEG_LAT)
+ *
+ * Note on ExtrudeGeometry / ShapeGeometry:
+ *   2D Shapes live in XY with x = toX(lng), y = toZ(lat) (+Y = North).
+ *   Rotating by -Math.PI/2 around X maps (x, y, z) -> (x, z, -y), so
+ *   extrusion +Z becomes world +Y (up) and shape +Y becomes world -Z
+ *   (North). Any 2D centroid c2 in shape space maps to world (c2.x, y, -c2.y).
  *
  * This component imports `three` directly, so it must stay behind the
  * lazy route/page boundary — /map and the rest of the app never pay
@@ -22,6 +26,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import {
   HERO_SLUGS,
@@ -37,8 +42,8 @@ const STATUS_TO_HEX: Record<BuildingStatus, number> = {
   OCCUPIED: 0xef4444,
   UNKNOWN: 0xb9c2cf,
 };
-const GROUND_HEX = 0xe7e2d5;
-const SKY_HEX = 0xf0ebdf;
+const GROUND_HEX = 0xe3e5d8;
+const SKY_HEX = 0xedf0ea;
 
 // ~22% darker for edge lines — cheap "depth" cue without shadow maps.
 const darken = (hex: number, f = 0.78): number => {
@@ -66,6 +71,32 @@ type PolygonFeature = {
   properties: PolygonProps;
 };
 
+interface ContextFeature {
+  type: "Feature";
+  geometry:
+    | { type: "LineString"; coordinates: number[][] }
+    | { type: "Polygon"; coordinates: number[][][] };
+  properties: {
+    kind: "road" | "area" | "waterway";
+    tier: string;
+    highway?: string;
+    name?: string;
+  };
+}
+
+interface GlbModelEntry {
+  /** Path relative to public/models/, e.g. "necb.glb" */
+  file: string;
+  /** Target footprint width in meters (auto-scales model if set) */
+  targetWidth?: number;
+  /** Optional explicit uniform scale multiplier */
+  scale?: number;
+  /** Y-axis rotation in degrees */
+  rotationDeg?: number;
+  /** Vertical offset in meters */
+  yOffset?: number;
+}
+
 interface CampusSceneProps {
   /** slug -> availability status; recolors meshes without rebuilding. */
   statusBySlug: Map<string, BuildingStatus>;
@@ -83,6 +114,23 @@ interface CampusSceneProps {
 const M_PER_DEG_LNG = 111320 * Math.cos((5.042 * Math.PI) / 180);
 const M_PER_DEG_LAT = 110540;
 const STATUSES: BuildingStatus[] = ["FREE", "ENDING_SOON", "OCCUPIED", "UNKNOWN"];
+
+const ROAD_STYLE: Record<string, { width: number; y: number; color: number; curb?: number }> = {
+  major: { width: 10.5, y: 0.16, color: 0x565e69, curb: 12.2 },
+  road: { width: 7.0, y: 0.14, color: 0x6b7480, curb: 8.4 },
+  service: { width: 4.5, y: 0.12, color: 0x8b929a },
+  path: { width: 2.3, y: 0.1, color: 0xc9bfa8 },
+  water: { width: 4.5, y: 0.08, color: 0x8ec5e8 },
+};
+
+const AREA_STYLE: Record<string, { y: number; color: number }> = {
+  campus: { y: 0.02, color: 0xdce2cf },
+  green: { y: 0.04, color: 0xc7dab0 },
+  woods: { y: 0.05, color: 0xb1cb99 },
+  pitch: { y: 0.06, color: 0x9ac47b },
+  parking: { y: 0.07, color: 0xcfd4da },
+  water: { y: 0.07, color: 0x8ec5e8 },
+};
 
 /** Point-in-ring signed area; flips rings so triangulation never fails. */
 const signedArea = (ring: number[][]): number => {
@@ -112,12 +160,59 @@ const areaCentroid = (pts: THREE.Vector2[]): THREE.Vector2 => {
   return new THREE.Vector2(cx / (6 * a), cy / (6 * a));
 };
 
-/** Deterministic tiny hash for label jitter — stable across reloads. */
+/** Deterministic tiny hash for jitter & tree placement — stable across reloads. */
 const hashStr = (s: string): number => {
   let h = 0;
   for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0;
   return Math.abs(h);
 };
+
+/** Build a flat ground ribbon geometry along a world-space XZ polyline. */
+function buildRoadRibbon(
+  pts: Array<[number, number]>,
+  width: number,
+  y: number,
+): THREE.BufferGeometry | null {
+  if (pts.length < 2) return null;
+  const hw = width / 2;
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const indices: number[] = [];
+  let vtx = 0;
+
+  for (let i = 0; i < pts.length - 1; i++) {
+    const [x0, z0] = pts[i];
+    const [x1, z1] = pts[i + 1];
+    const dx = x1 - x0;
+    const dz = z1 - z0;
+    const len = Math.hypot(dx, dz);
+    if (len < 0.1) continue;
+    // Perpendicular unit vector in XZ plane
+    const nx = (-dz / len) * hw;
+    const nz = (dx / len) * hw;
+    // Extend ends slightly by 0.35 * hw to bridge miter gaps at bends
+    const ex = (dx / len) * (hw * 0.35);
+    const ez = (dz / len) * (hw * 0.35);
+
+    const ax = x0 - ex + nx, az = z0 - ez + nz;
+    const bx = x0 - ex - nx, bz = z0 - ez - nz;
+    const cx = x1 + ex + nx, cz = z1 + ez + nz;
+    const dxp = x1 + ex - nx, dzp = z1 + ez - nz;
+
+    positions.push(ax, y, az, bx, y, bz, cx, y, cz, dxp, y, dzp);
+    normals.push(0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0);
+    // CCW winding when viewed from +Y (above) so front-face points UP
+    indices.push(vtx, vtx + 2, vtx + 1, vtx + 1, vtx + 2, vtx + 3);
+    vtx += 4;
+  }
+
+  if (vtx === 0) return null;
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute("normal", new THREE.Float32BufferAttribute(normals, 3));
+  geo.setIndex(indices);
+  return geo;
+}
 
 export default function CampusScene({
   statusBySlug,
@@ -143,20 +238,30 @@ export default function CampusScene({
     ready: boolean;
   } | null>(null);
 
-  const featuresPromise = useMemo(
+  const dataPromise = useMemo(
     () =>
-      fetch(`${import.meta.env.BASE_URL}data/campus-polygons.geojson`)
-        .then((r) =>
-          r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`)),
-        )
-        .then(
-          (j: { features: PolygonFeature[] }) =>
-            j.features.filter(
-              (f) =>
-                f.properties?.source !== "hand-box" &&
-                f.geometry?.type === "Polygon",
-            ) as PolygonFeature[],
-        ),
+      Promise.all([
+        fetch(`${import.meta.env.BASE_URL}data/campus-polygons.geojson`)
+          .then((r) =>
+            r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`)),
+          )
+          .then(
+            (j: { features: PolygonFeature[] }) =>
+              j.features.filter(
+                (f) =>
+                  f.properties?.source !== "hand-box" &&
+                  f.geometry?.type === "Polygon",
+              ) as PolygonFeature[],
+          ),
+        fetch(`${import.meta.env.BASE_URL}data/campus-context.geojson`)
+          .then((r) => (r.ok ? r.json() : { features: [] }))
+          .then((j: { features?: ContextFeature[] }) => j.features ?? [])
+          .catch(() => [] as ContextFeature[]),
+        fetch(`${import.meta.env.BASE_URL}models/manifest.json`)
+          .then((r) => (r.ok ? r.json() : {}))
+          .then((j: Record<string, GlbModelEntry>) => j ?? {})
+          .catch(() => ({} as Record<string, GlbModelEntry>)),
+      ]),
     [],
   );
 
@@ -197,9 +302,9 @@ export default function CampusScene({
     controls.minDistance = 60;
     controls.maxDistance = 1800;
 
-    scene.add(new THREE.HemisphereLight(0xffffff, 0xb3a992, 2.1));
-    const dirLight = new THREE.DirectionalLight(0xffffff, 1.5);
-    dirLight.position.set(260, 480, 180);
+    scene.add(new THREE.HemisphereLight(0xffffff, 0xa8b39a, 2.0));
+    const dirLight = new THREE.DirectionalLight(0xfffaf0, 1.55);
+    dirLight.position.set(280, 500, 220);
     scene.add(dirLight);
 
     const ground = new THREE.Mesh(
@@ -208,28 +313,35 @@ export default function CampusScene({
     );
     ground.rotation.x = -Math.PI / 2;
     scene.add(ground);
-    const grid = new THREE.GridHelper(2400, 48, 0xd8d2c4, 0xdedad0);
-    grid.position.y = 0.15;
-    scene.add(grid);
-    // Roof materials carry the status color (caps) only as a FALLBACK —
-    // when terrain imagery is available, named venues get real satellite
-    // roof crops (see fetch-satellite.mjs) and status moves to the
-    // tinted label pill.
+
+    // Roof materials carry the status color (caps) for extruded venues.
     const roofMats = new Map<BuildingStatus, THREE.MeshLambertMaterial>();
     const lineMats = new Map<BuildingStatus, THREE.LineBasicMaterial>();
+    const haloMats = new Map<BuildingStatus, THREE.MeshBasicMaterial>();
     for (const s of STATUSES) {
       roofMats.set(s, new THREE.MeshLambertMaterial({ color: STATUS_TO_HEX[s] }));
       lineMats.set(s, new THREE.LineBasicMaterial({ color: darken(STATUS_TO_HEX[s]) }));
+      haloMats.set(
+        s,
+        new THREE.MeshBasicMaterial({
+          color: STATUS_TO_HEX[s],
+          transparent: true,
+          opacity: 0.72,
+          side: THREE.DoubleSide,
+        }),
+      );
     }
-    const unnamedRoofMat = new THREE.MeshLambertMaterial({ color: 0x99a1ab });
-    const unnamedLineMat = new THREE.LineBasicMaterial({ color: darken(0x99a1ab) });
+    const unnamedRoofMat = new THREE.MeshLambertMaterial({ color: 0x9ea7b2 });
+    const unnamedLineMat = new THREE.LineBasicMaterial({ color: darken(0x9ea7b2) });
     const parapetMat = new THREE.MeshLambertMaterial({ color: 0x64748b });
+    const contextMats: THREE.Material[] = [];
     // Photo-derived hero set (public/buildings photos → heroModels.ts)
     const heroMats = createHeroMaterials();
     // invisible selection volumes over hero composites
     const heroPickMat = new THREE.MeshBasicMaterial({ visible: false });
 
     const pickables: THREE.Mesh[] = [];
+    const heroHalos: Array<{ slug: string; mesh: THREE.Mesh }> = [];
     const labels: THREE.Sprite[] = [];
     // Venue centroids for tap-to-focus + the fitted-camera pose for the
     // intro dolly and "back to campus" — populated during scene build,
@@ -328,7 +440,8 @@ export default function CampusScene({
     };
 
     // Recolor shared materials when statuses arrive/change. Roofs carry
-    // the status color; label pills get a matching light tint.
+    // the status color; hero buildings get a ground status ring; label
+    // pills get a matching light tint.
     const PILL_TINT: Record<BuildingStatus, number> = {
       FREE: 0xbdf0dd,
       ENDING_SOON: 0xffe8c2,
@@ -342,7 +455,7 @@ export default function CampusScene({
           line?: THREE.LineSegments;
           heroPick?: boolean;
         };
-        // hero pick volumes stay invisible; the pill carries their status
+        // hero pick volumes stay invisible; the halo + pill carry their status
         if (heroPick) continue;
         const status: BuildingStatus = statusRef.current.get(slug) ?? "UNKNOWN";
         mesh.material = [
@@ -350,6 +463,10 @@ export default function CampusScene({
           wallMat,
         ];
         if (line) line.material = lineMats.get(status) ?? lineMats.get("UNKNOWN")!;
+      }
+      for (const { slug, mesh } of heroHalos) {
+        const status: BuildingStatus = statusRef.current.get(slug) ?? "UNKNOWN";
+        mesh.material = haloMats.get(status) ?? haloMats.get("UNKNOWN")!;
       }
       for (const sprite of labels) {
         const { slug } = sprite.userData as { slug: string };
@@ -362,10 +479,10 @@ export default function CampusScene({
     let needsRender = true;
     // Data projection origin, captured during scene build; the DEV ground
     // picker converts ray hits back to lng/lat through these.
-    const proj = { lng: 5.042, lat: 7.977, ready: false };
+    const proj = { lng: 7.977, lat: 5.042, ready: false };
 
-    void featuresPromise
-      .then((features) => {
+    void dataPromise
+      .then(([features, contextFeatures, glbManifest]) => {
         if (disposed) return;
         if (features.length === 0) throw new Error("no polygon data");
 
@@ -380,15 +497,157 @@ export default function CampusScene({
         }
         const centerLng = (minLng + maxLng) / 2;
         const centerLat = (minLat + maxLat) / 2;
+        // East = +X, North = +toZ in 2D shape space -> world -Z after rotateX(-PI/2)
         const toX = (lng: number) => (lng - centerLng) * M_PER_DEG_LNG;
         const toZ = (lat: number) => (lat - centerLat) * M_PER_DEG_LAT;
         proj.lng = centerLng;
         proj.lat = centerLat;
         proj.ready = true;
 
+        // Track building exclusion boxes in world XZ so instanced trees never
+        // spawn inside a building footprint.
+        const buildingBoxes: Array<{ minX: number; maxX: number; minZ: number; maxZ: number }> = [];
+
+        // ---- 1. OSM ground context: landuse areas + roads/paths ----
+        if (contextFeatures.length === 0) {
+          const grid = new THREE.GridHelper(2400, 48, 0xd4d6c8, 0xdcded2);
+          grid.position.y = 0.15;
+          scene.add(grid);
+        } else {
+          const areasByTier = new Map<string, THREE.BufferGeometry[]>();
+          const roadsByTier = new Map<string, THREE.BufferGeometry[]>();
+          const curbGeos: THREE.BufferGeometry[] = [];
+          const roadSegments: Array<[number, number, number, number]> = [];
+
+          for (const cf of contextFeatures) {
+            const { kind, tier } = cf.properties;
+            if (kind === "area" && cf.geometry.type === "Polygon") {
+              const outer = cf.geometry.coordinates[0];
+              if (!outer || outer.length < 4) continue;
+              const ring = signedArea(outer) < 0 ? [...outer].reverse() : outer;
+              const pts = ring
+                .slice(0, -1)
+                .map(([lng, lat]) => new THREE.Vector2(toX(lng), toZ(lat)));
+              const style = AREA_STYLE[tier];
+              if (!style) continue;
+              const geo = new THREE.ShapeGeometry(new THREE.Shape(pts));
+              geo.rotateX(-Math.PI / 2);
+              geo.translate(0, style.y, 0);
+              const list = areasByTier.get(tier) ?? [];
+              list.push(geo);
+              areasByTier.set(tier, list);
+            } else if (
+              (kind === "road" || kind === "waterway") &&
+              cf.geometry.type === "LineString"
+            ) {
+              const style = ROAD_STYLE[tier];
+              if (!style) continue;
+              const worldPts: Array<[number, number]> = cf.geometry.coordinates.map(
+                ([lng, lat]) => [toX(lng), -toZ(lat)],
+              );
+              const ribbon = buildRoadRibbon(worldPts, style.width, style.y);
+              if (ribbon) {
+                const list = roadsByTier.get(tier) ?? [];
+                list.push(ribbon);
+                roadsByTier.set(tier, list);
+              }
+              if (style.curb) {
+                const curb = buildRoadRibbon(worldPts, style.curb, style.y - 0.015);
+                if (curb) curbGeos.push(curb);
+              }
+              for (let i = 0; i < worldPts.length - 1; i++) {
+                roadSegments.push([
+                  worldPts[i][0],
+                  worldPts[i][1],
+                  worldPts[i + 1][0],
+                  worldPts[i + 1][1],
+                ]);
+              }
+            }
+          }
+
+          for (const [tier, geos] of areasByTier) {
+            const style = AREA_STYLE[tier];
+            const mat = new THREE.MeshLambertMaterial({
+              color: style.color,
+              side: THREE.DoubleSide,
+            });
+            contextMats.push(mat);
+            const merged = mergeGeometries(geos, false);
+            if (merged) {
+              scene.add(new THREE.Mesh(merged, mat));
+              for (const g of geos) g.dispose();
+            } else {
+              for (const g of geos) scene.add(new THREE.Mesh(g, mat));
+            }
+          }
+
+          if (curbGeos.length) {
+            const curbMat = new THREE.MeshLambertMaterial({
+              color: 0xd5d2c5,
+              side: THREE.DoubleSide,
+            });
+            contextMats.push(curbMat);
+            const merged = mergeGeometries(curbGeos, false);
+            if (merged) {
+              scene.add(new THREE.Mesh(merged, curbMat));
+              for (const g of curbGeos) g.dispose();
+            } else {
+              for (const g of curbGeos) scene.add(new THREE.Mesh(g, curbMat));
+            }
+          }
+
+          for (const [tier, geos] of roadsByTier) {
+            const style = ROAD_STYLE[tier];
+            const mat = new THREE.MeshLambertMaterial({
+              color: style.color,
+              side: THREE.DoubleSide,
+            });
+            contextMats.push(mat);
+            const merged = mergeGeometries(geos, false);
+            if (merged) {
+              scene.add(new THREE.Mesh(merged, mat));
+              for (const g of geos) g.dispose();
+            } else {
+              for (const g of geos) scene.add(new THREE.Mesh(g, mat));
+            }
+          }
+        }
+
+        const gltfLoader = new GLTFLoader();
+
+        // ---- 2. Buildings (hero models + named extrusions + unnamed pool) ----
         const namedGroup = new THREE.Group();
         const unnamedGeos: THREE.ExtrudeGeometry[] = [];
         const parapetGeos: THREE.ExtrudeGeometry[] = [];
+
+        // Precompute named building boxes so unnamed ML detections overlapping
+        // a named venue don't render as stray duplicate blocks.
+        const namedBoxes: Array<{ minX: number; maxX: number; minZ: number; maxZ: number }> = [];
+        for (const f of features) {
+          if (!f.properties.named) continue;
+          const g = f.geometry as { type: "Polygon"; coordinates: number[][][] };
+          let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+          for (const [lng, lat] of g.coordinates[0]) {
+            const x = toX(lng);
+            const z = -toZ(lat);
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (z < minZ) minZ = z;
+            if (z > maxZ) maxZ = z;
+          }
+          namedBoxes.push({ minX: minX - 4, maxX: maxX + 4, minZ: minZ - 4, maxZ: maxZ + 4 });
+        }
+
+        const shapeAreaM2 = (pts: THREE.Vector2[]): number => {
+          let a = 0;
+          for (let i = 0; i < pts.length; i++) {
+            const p = pts[i];
+            const q = pts[(i + 1) % pts.length];
+            a += p.x * q.y - q.x * p.y;
+          }
+          return Math.abs(a) / 2;
+        };
 
         for (const f of features) {
           const p = f.properties;
@@ -397,22 +656,160 @@ export default function CampusScene({
           if (outer.length < 4) continue;
           const ring = signedArea(outer) < 0 ? [...outer].reverse() : outer;
 
+          // Shape in XY where +X = East, +Y = North; rotateX(-PI/2) maps +Y -> -Z (North).
           const shapePts = ring
             .slice(0, -1)
-            .map(([lng, lat]) => new THREE.Vector2(toX(lng), -toZ(lat)));
+            .map(([lng, lat]) => new THREE.Vector2(toX(lng), toZ(lat)));
+
+          // Filter out noisy Microsoft ML false-positives (tiny kiosks/sheds/patches
+          // and duplicate blobs overlapping a named venue). Always keep OSM buildings.
+          if (!p.named && p.source === "ms-ml") {
+            const areaM2 = shapeAreaM2(shapePts);
+            if (areaM2 < 280) continue;
+            const cCheck = areaCentroid(shapePts);
+            const cx = cCheck.x;
+            const cz = -cCheck.y;
+            if (
+              namedBoxes.some(
+                (b) => cx >= b.minX && cx <= b.maxX && cz >= b.minZ && cz <= b.maxZ,
+              )
+            ) {
+              continue;
+            }
+          }
+
           const shape = new THREE.Shape(shapePts);
 
-          // Area-weighted (shoelace) centroid — label/model anchor that
-          // stays centered on irregular footprints.
+          // Record world XZ bbox for tree exclusion
+          let bMinX = Infinity, bMaxX = -Infinity, bMinZ = Infinity, bMaxZ = -Infinity;
+          for (const pt of shapePts) {
+            const wx = pt.x;
+            const wz = -pt.y;
+            if (wx < bMinX) bMinX = wx;
+            if (wx > bMaxX) bMaxX = wx;
+            if (wz < bMinZ) bMinZ = wz;
+            if (wz > bMaxZ) bMaxZ = wz;
+          }
+          buildingBoxes.push({
+            minX: bMinX - 8,
+            maxX: bMaxX + 8,
+            minZ: bMinZ - 8,
+            maxZ: bMaxZ + 8,
+          });
+
+          // Area-weighted (shoelace) centroid in shape space -> world (c2.x, y, -c2.y)
           const c2 = areaCentroid(shapePts);
+          const worldCX = c2.x;
+          const worldCZ = -c2.y;
+
+          // ---- custom GLB models (AI photo-to-3D or scanned meshes in
+          // public/models/manifest.json), taking priority over procedural heroes.
+          const glbSpec = p.named ? glbManifest[p.slug] : undefined;
+          if (p.named && glbSpec?.file) {
+            const la = p.center
+              ? new THREE.Vector3(toX(p.center[0]), 0, -toZ(p.center[1]))
+              : new THREE.Vector3(worldCX, 0, worldCZ);
+            const approxW = Math.max(bMaxX - bMinX - 16, 18);
+            const approxD = Math.max(bMaxZ - bMinZ - 16, 14);
+            const approxH = Math.max(Number(p.height_est) || 10, 6);
+
+            const ringRadius = Math.hypot(approxW, approxD) * 0.54;
+            const halo = new THREE.Mesh(
+              new THREE.RingGeometry(ringRadius, ringRadius + 1.8, 36),
+              haloMats.get("UNKNOWN")!,
+            );
+            halo.rotation.x = -Math.PI / 2;
+            halo.position.set(la.x, 0.22, la.z);
+            namedGroup.add(halo);
+            heroHalos.push({ slug: p.slug, mesh: halo });
+
+            const pick = new THREE.Mesh(
+              new THREE.BoxGeometry(approxW + 2, approxH, approxD + 2),
+              heroPickMat,
+            );
+            pick.position.set(la.x, approxH / 2, la.z);
+            pick.userData = { slug: p.slug, heroPick: true };
+            namedGroup.add(pick);
+            pickables.push(pick);
+
+            const sprite = labelSprite(p.title);
+            sprite.position.set(la.x, approxH + 4, la.z);
+            sprite.userData = { slug: p.slug };
+            namedGroup.add(sprite);
+            labels.push(sprite);
+
+            centers.set(p.slug, {
+              x: la.x,
+              y: approxH / 2,
+              z: la.z,
+              h: approxH,
+            });
+
+            const modelUrl = `${import.meta.env.BASE_URL}models/${glbSpec.file}`;
+            gltfLoader.load(
+              modelUrl,
+              (gltf) => {
+                if (disposed) return;
+                const rootObj = gltf.scene;
+                const box = new THREE.Box3().setFromObject(rootObj);
+                const size = box.getSize(new THREE.Vector3());
+                const center = box.getCenter(new THREE.Vector3());
+                const maxPlan = Math.max(size.x, size.z, 0.001);
+                const s =
+                  glbSpec.scale ??
+                  (glbSpec.targetWidth ?? Math.max(approxW, approxD)) / maxPlan;
+                rootObj.scale.setScalar(s);
+                rootObj.position.set(
+                  la.x - center.x * s,
+                  (glbSpec.yOffset ?? 0) - box.min.y * s,
+                  la.z - center.z * s,
+                );
+                if (glbSpec.rotationDeg) {
+                  rootObj.rotation.y = (glbSpec.rotationDeg * Math.PI) / 180;
+                }
+                namedGroup.add(rootObj);
+                needsRender = true;
+              },
+              undefined,
+              (err) => {
+                console.warn(`[3d] failed to load GLB ${modelUrl}:`, err);
+              },
+            );
+            continue;
+          }
 
           // ---- photo-derived heroes: real models (public/buildings/*.jpg
           // encoded in heroModels.ts), replacing the generic extrude.
           if (p.named && HERO_SLUGS.has(p.slug)) {
             const built = buildHero(p.slug, heroMats);
             if (built) {
-              built.group.position.set(c2.x, 0, c2.y);
+              // Anchor at data `center` when present so pin corrections move the model.
+              const la = p.center
+                ? new THREE.Vector3(toX(p.center[0]), 0, -toZ(p.center[1]))
+                : new THREE.Vector3(worldCX, 0, worldCZ);
+
+              built.group.position.set(la.x, 0, la.z);
               namedGroup.add(built.group);
+
+              // Expand tree exclusion around hero model bounds
+              buildingBoxes.push({
+                minX: la.x - built.W / 2 - 8,
+                maxX: la.x + built.W / 2 + 8,
+                minZ: la.z - built.D / 2 - 8,
+                maxZ: la.z + built.D / 2 + 8,
+              });
+
+              // Subtle ground-level status ring around hero footprints
+              const ringRadius = Math.hypot(built.W, built.D) * 0.54;
+              const halo = new THREE.Mesh(
+                new THREE.RingGeometry(ringRadius, ringRadius + 1.8, 36),
+                haloMats.get("UNKNOWN")!,
+              );
+              halo.rotation.x = -Math.PI / 2;
+              halo.position.set(la.x, 0.22, la.z);
+              namedGroup.add(halo);
+              heroHalos.push({ slug: p.slug, mesh: halo });
+
               // Invisible pick volume so selection + tap-to-focus work on
               // the composite model (heroPick: applyStatuses must not
               // overwrite its material).
@@ -420,36 +817,27 @@ export default function CampusScene({
                 new THREE.BoxGeometry(built.W + 2, built.height, built.D + 2),
                 heroPickMat,
               );
-              pick.position.set(c2.x, built.height / 2, c2.y);
+              pick.position.set(la.x, built.height / 2, la.z);
               pick.userData = { slug: p.slug, heroPick: true };
               namedGroup.add(pick);
               pickables.push(pick);
 
               const sprite = labelSprite(p.title);
-              // Anchor at the data's `center` (pin for oversized compound
-              // rings, ring centroid otherwise) — can't drift off the
-              // venue like raw ring math on sparse outlines.
-              const la = p.center
-                ? new THREE.Vector3(
-                    (p.center[0] - centerLng) * M_PER_DEG_LNG,
-                    0,
-                    -((p.center[1] - centerLat) * M_PER_DEG_LAT),
-                  )
-                : new THREE.Vector3(c2.x, 0, c2.y);
-              sprite.position.set(la.x, built.height + 3, la.z);
+              sprite.position.set(la.x, built.height + 4, la.z);
               sprite.userData = { slug: p.slug };
               namedGroup.add(sprite);
               labels.push(sprite);
 
               centers.set(p.slug, {
-                x: c2.x,
+                x: la.x,
                 y: built.height / 2,
-                z: c2.y,
+                z: la.z,
                 h: built.height,
               });
               continue;
             }
           }
+
           // Unnamed ML volumes get ±1.1 m deterministic jitter: ML
           // detections occasionally overlap, and exactly-equal top faces
           // between a grey blob and a colored venue would shimmer
@@ -463,7 +851,7 @@ export default function CampusScene({
             depth: height,
             bevelEnabled: false,
           });
-          geo.rotateX(-Math.PI / 2); // extrusion +Z -> world up (+Y)
+          geo.rotateX(-Math.PI / 2); // extrusion +Z -> world up (+Y), +Y -> -Z (North)
 
           if (!p.named) {
             unnamedGeos.push(geo);
@@ -490,33 +878,28 @@ export default function CampusScene({
           const sprite = labelSprite(p.title);
           // Same center rule as the hero branch: data `center` first.
           const la = p.center
-            ? new THREE.Vector3(
-                (p.center[0] - centerLng) * M_PER_DEG_LNG,
-                0,
-                -((p.center[1] - centerLat) * M_PER_DEG_LAT),
-              )
-            : new THREE.Vector3(c2.x, 0, c2.y);
-          sprite.position.set(la.x, height + 3, la.z);
+            ? new THREE.Vector3(toX(p.center[0]), 0, -toZ(p.center[1]))
+            : new THREE.Vector3(worldCX, 0, worldCZ);
+          sprite.position.set(la.x, height + 3.5, la.z);
           sprite.userData = { slug: p.slug };
           namedGroup.add(sprite);
           labels.push(sprite);
 
           centers.set(p.slug, {
-            x: c2.x,
+            x: la.x,
             y: height / 2,
-            z: c2.y,
+            z: la.z,
             h: height,
           });
 
           // Parapet lip: a thin rim following the roof edge (footprint
-          // shrunk 7% toward the centroid, extruded 0.55 m). This is the
-          // detail that separates "extruded polygon" from "building".
+          // shrunk 7% toward the centroid, extruded 0.55 m).
           const parapetShape = new THREE.Shape(
             ring
               .slice(0, -1)
               .map(([lng, lat]) => {
                 const x = toX(lng);
-                const y = -toZ(lat);
+                const y = toZ(lat);
                 return new THREE.Vector2(
                   c2.x + (x - c2.x) * 0.93,
                   c2.y + (y - c2.y) * 0.93,
@@ -532,14 +915,14 @@ export default function CampusScene({
           parapetGeos.push(pGeo);
         }
 
-        // Unnamed pool: one merged mesh + one merged edges object —
-        // ~250 detections for ~2 draw calls. use_groups preserves each
-        // building's cap/wall material groups so the merged blob gets the
-        // window texture too.
+        // Unnamed pool: one merged solid mesh + one merged edges object —
+        // ~250 detections for ~2 draw calls. useGroups=false so every
+        // building shares the solid stone material (useGroups=true assigns
+        // materialIndex 0..N-1 which leaves buildings 2+ invisible).
         if (unnamedGeos.length) {
-          const merged = mergeGeometries(unnamedGeos, true);
+          const merged = mergeGeometries(unnamedGeos, false);
           if (merged) {
-            const blob = new THREE.Mesh(merged, [unnamedRoofMat, wallMat]);
+            const blob = new THREE.Mesh(merged, unnamedRoofMat);
             scene.add(blob);
             const blobEdges = new THREE.LineSegments(
               new THREE.EdgesGeometry(merged, 26),
@@ -547,12 +930,10 @@ export default function CampusScene({
             );
             blobEdges.renderOrder = 2;
             scene.add(blobEdges);
-            for (const geo of unnamedGeos) geo.dispose(); // merged and retired
+            for (const geo of unnamedGeos) geo.dispose();
           } else {
-            // mergeGeometries unavailable for these rings — fall back to
-            // individual meshes (disposal: scene traverse at cleanup).
             for (const geo of unnamedGeos) {
-              scene.add(new THREE.Mesh(geo, [unnamedRoofMat, wallMat]));
+              scene.add(new THREE.Mesh(geo, unnamedRoofMat));
             }
           }
         }
@@ -574,11 +955,10 @@ export default function CampusScene({
 
         scene.add(namedGroup);
 
-        // Fit the camera to the campus extent.
-        const span = Math.max(
-          (maxLng - minLng) * M_PER_DEG_LNG,
-          (maxLat - minLat) * M_PER_DEG_LAT,
-        );
+        // Fit the camera to the campus extent (looking North from the South-East).
+        const spanX = (maxLng - minLng) * M_PER_DEG_LNG;
+        const spanZ = (maxLat - minLat) * M_PER_DEG_LAT;
+        const span = Math.max(spanX, spanZ);
         const dist = Math.min(Math.max(span * 0.62, 260), 900);
         camera.position.set(dist * 0.25, dist * 0.75, dist * 0.8);
         controls.update();
@@ -731,6 +1111,8 @@ export default function CampusScene({
       });
       for (const m of roofMats.values()) m.dispose();
       for (const m of lineMats.values()) m.dispose();
+      for (const m of haloMats.values()) m.dispose();
+      for (const m of contextMats) m.dispose();
       unnamedRoofMat.dispose();
       unnamedLineMat.dispose();
       parapetMat.dispose();
@@ -741,8 +1123,8 @@ export default function CampusScene({
       renderer.dispose();
       renderer.domElement.remove();
     };
-    // featuresPromise is stable (useMemo []); statuses flow via statusRef.
-  }, [featuresPromise]);
+    // dataPromise is stable (useMemo []); statuses flow via statusRef.
+  }, [dataPromise]);
 
   // Declarative side of tap-to-focus: the page lifts the selection into
   // `focusSlug`; this effect translates it into a camera flight.

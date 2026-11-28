@@ -10,6 +10,8 @@
     "build": "vite build",
     "build:polygons": "node scripts/build-campus-polygons.mjs",
     "fetch:buildings": "node scripts/fetch-open-buildings.mjs",
+    "fetch:context": "node scripts/fetch-campus-context.mjs",
+    "extract:satellite": "python3 scripts/extract-satellite-features.py",
     "fetch:ms": "node scripts/fetch-ms-footprints.mjs",
     "fetch:satellite": "node scripts/fetch-satellite.mjs",
     "preview": "vite preview",
